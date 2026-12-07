@@ -19,8 +19,8 @@ def extract_contact_info(text: str) -> dict:
     """
     Extracts email addresses and phone numbers using regular expressions.
     """
-    email_pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
-    phone_pattern = r'\(?\+?[0-9 R-]{1,3}\)?[-.\s]?[0-9]{3,4}[-.\s]?[0-9]{4,6}'
+    email_pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+    phone_pattern = r'(?:\+?\d{1,3}[\s.-]?)?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{4}'
 
     emails = re.findall(email_pattern, text)
     phones = re.findall(phone_pattern, text)
@@ -36,7 +36,7 @@ def parse_resume(pdf_path: str) -> dict:
     """
     print(f"[*] Parsing resume: {pdf_path}")
     raw_text = extract_text_from_pdf(pdf_path)
-    
+
     if not raw_text.strip():
         return {"error": "Empty or unreadable PDF text."}
 
@@ -50,8 +50,10 @@ def parse_resume(pdf_path: str) -> dict:
         "name": candidate_name,
         "email": contact_info["email"],
         "phone": contact_info["phone"],
-        "raw_text_length": len(raw_text)
+        "raw_text_length": len(raw_text),
+        "full_text": raw_text
     }
 
 if __name__ == "__main__":
-    print("Parser agent module loaded successfully.")
+    # Test block for local standalone execution
+    print("Parser Agent ready. Call parse_resume('path/to/resume.pdf') to test.")
