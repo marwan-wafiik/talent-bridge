@@ -4,25 +4,31 @@ import tempfile
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from contextlib import asynccontextmanager
 
-from parser_agent import parse_resume, extract_text_from_pdf
-from hybrid_matcher import HybridMatcher
+from parser_agent import parse_resume
+from hybrid_matcher import HybridMatcher, get_encoder, normalize_rrf_score
 from explanation_agent import ExplanationAgent
 from hallucination_agent import audit_experience_timeline
 from bias_auditor import audit_algorithmic_bias
 from logger import log_event, log_error
-
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    get_encoder()
+    yield
 app = FastAPI(
     title="TalentBridge AI Engine API",
     description="Hybrid Semantic-Lexical Recruitment & Explainable AI Microservice",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan
 )
 
+explanation_agent = ExplanationAgent()
 # Enable CORS so the Frontend Team (React/Next.js/Mobile) can call this API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -54,7 +60,7 @@ async def upload_and_parse_resume(file: UploadFile = File(...)):
     Accepts a PDF file upload from the frontend, extracts text & contact info,
     and cleans up the temporary file.
     """
-    if not file.filename.lower().endswith(".pdf"):
+    if not file.filename or  not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
     
     temp_path = None
@@ -65,14 +71,16 @@ async def upload_and_parse_resume(file: UploadFile = File(...)):
             temp_path = tmp.name
             
         parsed_data = parse_resume(temp_path)
-        raw_text = extract_text_from_pdf(temp_path)
-        parsed_data["full_text"] = raw_text
+       if "error" in parsed_data:
+            raise HTTPException(status_code=422, detail=parsed_data["error"])
         
         return {
             "status": "success",
             "filename": file.filename,
             "data": parsed_data
         }
+    except HTTPException:
+        raise
     except Exception as e:
         log_error("ParserAgent", str(e))
         raise HTTPException(status_code=500, detail=f"Failed to parse PDF: {str(e)}")
@@ -86,6 +94,8 @@ def match_candidates(data: MatchRequest):
     Ranks candidates using BM25 + MiniLM Cosine Similarity + RRF,
     and generates a Gemini explanation for the top match.
     """
+    if not data.candidates:
+        return {"status": "success", "top_match_explanation": None, "matches": []}
     try:
         log_event("HybridMatcher", f"Matching {len(data.candidates)} candidates.")
         matcher = HybridMatcher(data.candidates)
@@ -96,16 +106,16 @@ def match_candidates(data: MatchRequest):
             ranked_output.append({
                 "candidate_index": idx,
                 "rrf_score": round(score, 4),
+                "match_score": round(normalize_rrf_score(score), 4),
                 "candidate_text": data.candidates[idx]
             })
             
         ai_explanation = None
         if data.explain_top_candidate and ranked_output:
             try:
-                explainer = ExplanationAgent()
-                top_text = ranked_output[0]["candidate_text"]
-                top_score = ranked_output[0]["rrf_score"]
-                ai_explanation = explainer.generate_match_explanation(
+               top_text = ranked_output[0]["candidate_text"]
+                top_score = ranked_output[0]["match_score"]
+                ai_explanation = explanation_agent.generate_match_explanation(
                     data.job_description, 
                     top_text, 
                     top_score
