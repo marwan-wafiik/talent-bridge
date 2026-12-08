@@ -1,7 +1,12 @@
 import os
 import shutil
 import tempfile
-from fastapi import FastAPI, HTTPException, UploadFile, File
+import hmac
+import time
+from collections import defaultdict, deque
+from threading import Lock
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -25,13 +30,43 @@ app = FastAPI(
 
 explanation_agent = ExplanationAgent()
 # Enable CORS so the Frontend Team (React/Next.js/Mobile) can call this API
+ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",") if origin.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=ALLOWED_ORIGINS != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+TALENTBRIDGE_API_KEY = os.getenv("TALENTBRIDGE_API_KEY", "").strip()
+RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_MAX", "60"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))
+_rate_limit_store: dict[str, deque[float]] = defaultdict(deque)
+_rate_limit_lock = Lock()
+
+@app.middleware("http")
+async def api_key_middleware(request: Request, call_next):
+    if TALENTBRIDGE_API_KEY and request.method != "OPTIONS" and request.url.path not in {"/", "/health", "/docs", "/openapi.json", "/redoc"}:
+        provided_key = request.headers.get("X-API-Key", "")
+        if not hmac.compare_digest(provided_key, TALENTBRIDGE_API_KEY):
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing X-API-Key"})
+    return await call_next(request)
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    if RATE_LIMIT_MAX > 0 and request.method != "OPTIONS":
+        forwarded_for = request.headers.get("X-Forwarded-For", "")
+        client_ip = forwarded_for.split(",")[0].strip() if forwarded_for else (request.client.host if request.client else "unknown")
+        now = time.monotonic()
+        with _rate_limit_lock:
+            timestamps = _rate_limit_store[client_ip]
+            while timestamps and now - timestamps[0] >= RATE_LIMIT_WINDOW:
+                timestamps.popleft()
+            if len(timestamps) >= RATE_LIMIT_MAX:
+                return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Please try again later."})
+            timestamps.append(now)
+    return await call_next(request)
 
 # --- Request Schemas ---
 class MatchRequest(BaseModel):
