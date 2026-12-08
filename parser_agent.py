@@ -1,5 +1,16 @@
 import re
-import pymupdf  # Modern PyMuPDF import
+import fitz
+
+
+def validate_pdf_bytes(data: bytes, max_bytes: int = 5 * 1024 * 1024) -> None:
+    """Validate that uploaded PDF bytes are non-empty, <= max_bytes, and start with %PDF-."""
+    if not data:
+        raise ValueError("Uploaded PDF file is empty.")
+    if len(data) > max_bytes:
+        raise ValueError(f"Uploaded PDF exceeds maximum allowed size of {max_bytes} bytes.")
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("Invalid PDF file: missing %PDF- magic header.")
+
 
 def extract_text_from_pdf(pdf_path: str) -> str:
     """
@@ -7,7 +18,7 @@ def extract_text_from_pdf(pdf_path: str) -> str:
     """
     text = ""
     try:
-        with pymupdf.open(pdf_path) as doc:
+        with fitz.open(pdf_path) as doc:
             for page in doc:
                 text += page.get_text("text") + "\n"
         return text
