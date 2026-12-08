@@ -1,21 +1,10 @@
-import threading
 import numpy as np
 from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
 
-_encoder_lock = threading.Lock()
-_encoder_instance = None
+from ai_extensions import get_shared_embedder
 
-
-def get_encoder() -> SentenceTransformer:
-    """Thread-safe module-level singleton for the SentenceTransformer encoder."""
-    global _encoder_instance
-    if _encoder_instance is None:
-        with _encoder_lock:
-            if _encoder_instance is None:
-                print("[*] Loading embedding model (MiniLM)...")
-                _encoder_instance = SentenceTransformer('all-MiniLM-L6-v2')
-    return _encoder_instance
+# Backward-compatible alias
+get_encoder = get_shared_embedder
 
 
 def normalize_rrf_score(rrf_score: float, k: int = 60, num_lists: int = 2) -> float:
@@ -36,7 +25,7 @@ class HybridMatcher:
         self.corpus = corpus_documents or []
 
         # Initialize Semantic Model (Sentence Transformers) via singleton
-        self.encoder = get_encoder()
+        self.encoder = get_shared_embedder()
 
         if not self.corpus:
             self.bm25 = None
