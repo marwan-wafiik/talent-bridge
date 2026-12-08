@@ -137,7 +137,7 @@ def main() -> None:
         audit_resp = client.post(
             "/api/audit-candidate",
             json={
-                "resume_text": "Jane Doe. Skills: Python, FastAPI, PostgreSQL, Docker. 5 years backend experience.",
+                "candidate_resume": "Jane Doe. Skills: Python, FastAPI, PostgreSQL, Docker. 5 years backend experience.",
                 "job_description": "Senior Backend Engineer using Python, FastAPI, PostgreSQL, and Docker.",
                 "blind_mode": True,
             },
