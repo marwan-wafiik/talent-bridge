@@ -80,8 +80,7 @@ def generate_interview_questions(
     def _parse_questions(raw: str) -> list[str] | None:
         cleaned = raw.strip()
         if cleaned.startswith("```"):
-            cleaned = cleaned.split("
-", 1)[-1].rsplit("```", 1)[0].strip()
+            cleaned = cleaned.split(chr(10), 1)[-1].rsplit("```", 1)[0].strip()
         parsed = json.loads(cleaned)
         if isinstance(parsed, list) and all(isinstance(q, str) and q.strip() for q in parsed):
             return [q.strip() for q in parsed[:5]]
