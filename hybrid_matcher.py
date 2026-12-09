@@ -1,4 +1,4 @@
-import numpy as np
+﻿import numpy as np
 from rank_bm25 import BM25Okapi
 
 from ai_extensions import get_shared_embedder
@@ -34,7 +34,7 @@ class HybridMatcher:
             return
 
         # 1. Initialize Lexical Model (BM25)
-        tokenized_corpus = [doc.lower().split() for doc in self.corpus]
+        tokenized_corpus = [doc.lower().split() or ["_empty_"] for doc in self.corpus]
         self.bm25 = BM25Okapi(tokenized_corpus)
 
         # 3. Encode corpus for vector space matching
