@@ -1,4 +1,4 @@
-import pytest
+﻿import pytest
 from fastapi.testclient import TestClient
 
 from api_server import app
@@ -127,7 +127,7 @@ def _register_and_login(role: str) -> tuple[str, dict[str, str]]:
 
 
 def test_security_response_headers():
-    response = client.get("/)
+    response = client.get("/")
     assert response.status_code == 200
     assert response.headers.get("X-Content-Type-Options") == "nosniff"
     assert response.headers.get("X-Frame-Options") == "DENY"

@@ -1,4 +1,4 @@
-import os
+﻿import os
 import tempfile
 import hmac
 import time
@@ -14,6 +14,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from database import Base, engine, limiter
+import models  # ensure all ORM tables are registered before create_all
 from auth import router as auth_router
 from core_routes import core_router
 from parser_agent import parse_resume, validate_pdf_bytes
@@ -22,6 +23,8 @@ from explanation_agent import ExplanationAgent
 from hallucination_agent import audit_experience_timeline
 from bias_auditor import audit_algorithmic_bias
 from logger import log_event, log_error
+
+Base.metadata.create_all(bind=engine)
 
 
 @asynccontextmanager
@@ -48,14 +51,14 @@ explanation_agent = ExplanationAgent()
 
 ALLOWED_ORIGINS = [
     origin.strip()
-    for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",")
     if origin.strip()
-] or ["http://localhost:3000"]
+] or ["*"]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
+    allow_credentials=ALLOWED_ORIGINS != ["*"],
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
@@ -70,8 +73,8 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
-API_KEY = os.getenv("API_KEY")
-RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "60"))
+API_KEY = os.getenv("TALENTBRIDGE_API_KEY") or os.getenv("API_KEY")
+RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX", "60"))
 RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
 _rate_limit_buckets: dict[str, deque[float]] = defaultdict(deque)
 _rate_limit_lock = Lock()
@@ -79,16 +82,13 @@ _rate_limit_lock = Lock()
 
 @app.middleware("http")
 async def api_key_and_rate_limit_middleware(request: Request, call_next):
-    if request.method == "OPTIONS" or request.url.path == "/health":
+    if request.method == "OPTIONS" or request.url.path in {"/", "/health", "/docs", "/openapi.json", "/redoc"}:
         return await call_next(request)
 
     if API_KEY and request.url.path.startswith("/api/"):
         provided_key = request.headers.get("X-API-Key", "")
         if not hmac.compare_digest(provided_key, API_KEY):
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Invalid or missing API key."},
-            )
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key."})
 
     client_host = request.client.host if request.client else "unknown"
     now = time.monotonic()
@@ -98,10 +98,7 @@ async def api_key_and_rate_limit_middleware(request: Request, call_next):
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
-            return JSONResponse(
-                status_code=429,
-                content={"detail": "Rate limit exceeded. Try again shortly."},
-            )
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Try again shortly."})
         bucket.append(now)
 
     return await call_next(request)
@@ -109,22 +106,33 @@ async def api_key_and_rate_limit_middleware(request: Request, call_next):
 
 class MatchRequest(BaseModel):
     job_description: str
-    candidate_resumes: list[str]
-    top_k: int = 3
+    candidates: list[str]
+    top_k: int = 5
+    explain_top_candidate: bool = True
 
 
+class AuditRequest(BaseModel):
+    job_description: str
+    candidate_resume: str
+
+
+@app.get("/")
 @app.get("/health")
 def health_check():
+    log_event("API", "Health check pinged.")
     return {
-        "status": "ok",
-        "service": "TalentBridge AI Engine",
-        "version": "1.0.0",
+        "status": "online",
+        "system": "TalentBridge AI Recruitment Engine",
+        "docs_url": "/docs",
     }
 
 
 @app.post("/api/parse-pdf")
-async def parse_pdf_endpoint(file: UploadFile = File(...)):
-    log_event(f"API Request: Parse PDF {file.filename}")
+async def upload_and_parse_resume(file: UploadFile = File(...)):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+
+    log_event("ParserAgent", f"Receiving uploaded file: {file.filename}")
     content = await file.read()
     try:
         validate_pdf_bytes(content)
@@ -140,16 +148,15 @@ async def parse_pdf_endpoint(file: UploadFile = File(...)):
             temp_path = tmp.name
 
         parsed_data = parse_resume(temp_path)
-        timeline_audit = audit_experience_timeline(parsed_data.get("raw_text", ""))
+        if "error" in parsed_data:
+            raise HTTPException(status_code=422, detail=parsed_data["error"])
 
-        return {
-            "status": "success",
-            "parsed_data": parsed_data,
-            "timeline_audit": timeline_audit,
-        }
+        return {"status": "success", "filename": file.filename, "data": parsed_data}
+    except HTTPException:
+        raise
     except Exception as e:
-        log_error(f"PDF Parsing API Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        log_error("ParserAgent", str(e))
+        raise HTTPException(status_code=500, detail=f"Failed to parse PDF: {str(e)}")
     finally:
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
@@ -157,33 +164,58 @@ async def parse_pdf_endpoint(file: UploadFile = File(...)):
 
 @app.post("/api/match")
 @limiter.limit("15/minute")
-def match_candidates(request: Request, req: MatchRequest):
-    log_event(
-        f"API Request: Match {len(req.candidate_resumes)} candidates against job."
-    )
+def match_candidates(request: Request, data: MatchRequest):
+    if not data.candidates:
+        return {"status": "success", "top_match_explanation": None, "matches": []}
+
     try:
-        matcher = HybridMatcher(req.candidate_resumes)
-        results = matcher.hybrid_match(req.job_description, top_k=req.top_k)
+        log_event("HybridMatcher", f"Matching {len(data.candidates)} candidates.")
+        matcher = HybridMatcher(data.candidates)
+        results = matcher.hybrid_match(data.job_description, top_k=data.top_k)
 
-        shortlist = []
+        ranked_output = []
         for idx, score in results:
-            cand_text = req.candidate_resumes[idx]
             norm_score = normalize_rrf_score(score)
-
-            explanation = explanation_agent.generate_match_explanation(
-                req.job_description, cand_text, norm_score
-            )
-            bias_audit = audit_algorithmic_bias(req.job_description, cand_text)
-
-            shortlist.append({
+            ranked_output.append({
                 "candidate_index": idx,
                 "rrf_score": round(score, 4),
                 "match_score": round(norm_score, 4),
-                "explanation": explanation,
-                "bias_audit": bias_audit,
+                "candidate_text": data.candidates[idx],
             })
 
-        return {"status": "success", "shortlist": shortlist}
+        ai_explanation = None
+        if data.explain_top_candidate and ranked_output:
+            try:
+                ai_explanation = explanation_agent.generate_match_explanation(
+                    data.job_description,
+                    ranked_output[0]["candidate_text"],
+                    ranked_output[0]["match_score"],
+                )
+            except Exception as exp_err:
+                log_error("ExplanationAgent", str(exp_err))
+                ai_explanation = "Explanation unavailable (check GEMINI_API_KEY configuration)."
+
+        return {
+            "status": "success",
+            "top_match_explanation": ai_explanation,
+            "matches": ranked_output,
+        }
     except Exception as e:
-        log_error(f"Match API Error: {e}")
+        log_error("HybridMatcher", str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/audit-candidate")
+def audit_candidate(data: AuditRequest):
+    try:
+        log_event("AuditAgent", "Running hallucination and bias audits.")
+        timeline_audit = audit_experience_timeline(data.candidate_resume)
+        bias_audit = audit_algorithmic_bias(data.job_description, data.candidate_resume)
+        return {
+            "status": "success",
+            "timeline_audit": timeline_audit,
+            "bias_audit": bias_audit,
+        }
+    except Exception as e:
+        log_error("AuditAgent", str(e))
         raise HTTPException(status_code=500, detail=str(e))
