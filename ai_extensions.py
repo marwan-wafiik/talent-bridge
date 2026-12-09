@@ -47,11 +47,18 @@ def generate_interview_questions(
     candidate_resume: str,
     blind_mode: bool = False,
 ) -> list[str]:
-    """Generate targeted interview questions using Gemini with XML prompt-injection defense."""
+    """Generate targeted interview questions using OpenRouter or Gemini with XML prompt-injection defense."""
+    import httpx
+
     resume_text = redact_pii(candidate_resume) if blind_mode else candidate_resume
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not openrouter_key and gemini_key.startswith("sk-or-"):
+        openrouter_key = gemini_key
+        gemini_key = ""
+
+    if not openrouter_key and not gemini_key:
         return list(_FALLBACK_QUESTIONS)
 
     system_instruction = (
@@ -70,8 +77,44 @@ def generate_interview_questions(
         "Generate 5 tailored interview questions as a JSON array of strings."
     )
 
+    def _parse_questions(raw: str) -> list[str] | None:
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("
+", 1)[-1].rsplit("```", 1)[0].strip()
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, list) and all(isinstance(q, str) and q.strip() for q in parsed):
+            return [q.strip() for q in parsed[:5]]
+        return None
+
+    if openrouter_key:
+        try:
+            resp = httpx.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {openrouter_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": os.getenv("OPENROUTER_MODEL", "openrouter/free"),
+                    "messages": [
+                        {"role": "system", "content": system_instruction},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.3,
+                },
+                timeout=30.0,
+            )
+            resp.raise_for_status()
+            questions = _parse_questions(resp.json()["choices"][0]["message"]["content"])
+            if questions:
+                return questions
+        except Exception:
+            pass
+        return list(_FALLBACK_QUESTIONS)
+
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(vertexai=gemini_key.startswith("AQ."), api_key=gemini_key)
         response = client.models.generate_content(
             model="gemini-2.5-flash",
             contents=prompt,
@@ -81,10 +124,9 @@ def generate_interview_questions(
                 response_mime_type="application/json",
             ),
         )
-        raw = (response.text or "").strip()
-        parsed = json.loads(raw)
-        if isinstance(parsed, list) and all(isinstance(q, str) and q.strip() for q in parsed):
-            return [q.strip() for q in parsed[:5]]
+        questions = _parse_questions(response.text or "")
+        if questions:
+            return questions
     except Exception:
         pass
 
